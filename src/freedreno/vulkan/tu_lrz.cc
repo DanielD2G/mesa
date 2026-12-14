@@ -1389,7 +1389,15 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
    }
 
    if (disable_lrz_due_to_fs) {
-      if (cmd->state.lrz.prev_direction != TU_LRZ_UNKNOWN || !cmd->state.lrz.gpu_dir_tracking) {
+      /* A read-only draw cannot change the depth hierarchy or its direction.
+       * Keep the FS exclusion for this draw even when preserving the hierarchy. */
+      const bool read_only = CHIP >= A8XX && !z_write_enable &&
+                             !cmd->vk.dynamic_graphics_state.ds.stencil.test_enable &&
+                             !cmd->vk.dynamic_graphics_state.feedback_loops &&
+                             !cmd->state.pipeline_feedback_loops &&
+                             !fs->fs.dynamic_input_attachments_used;
+      if (read_only || cmd->state.lrz.prev_direction != TU_LRZ_UNKNOWN ||
+          !cmd->state.lrz.gpu_dir_tracking) {
          perf_debug(cmd->device, "Skipping LRZ due to FS");
          temporary_disable_lrz = true;
       } else {

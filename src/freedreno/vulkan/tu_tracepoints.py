@@ -152,6 +152,10 @@ begin_end_tp('render_pass',
               Arg(type='int32_t',                               var='lrzDisabledAtDraw',                                    c_format='%d'),
               Arg(type='const char *',                          var='lrzWriteDisableReason',                                c_format='%s'),
               Arg(type='int32_t',                               var='lrzWriteDisabledAtDraw',                               c_format='%d'),
+              Arg(type='uint64_t',                              var='lrzImage',                                             c_format='%" PRIu64 "'),
+              Arg(type='uint32_t',                              var='lrzView',                                              c_format='%u'),
+              Arg(type='bool',                                  var='lrzDirSet',                                            c_format='%u'),
+              Arg(type='uint32_t',                              var='lrzPrevDirection',                                     c_format='%u'),
               Arg(type='uint32_t',                              var='lrzStatus', c_format='%s', to_prim_type='(fd_lrz_gpu_dir_to_str((enum fd_lrz_gpu_dir)({} & 0xff)))', is_indirect=True),
               ArgBlob(type='struct tu_bin_layout_data',         var='binInfo', c_format="%s", to_prim_type="tu_bin_layout_data_json_serialize({backend}, {})", length_arg='tu_bin_layout_data_size(binInfo)', copy_func="tu_bin_layout_data_copy", free_prim_type_func='ralloc_free'),])
 

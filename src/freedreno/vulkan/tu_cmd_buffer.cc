@@ -3217,7 +3217,10 @@ tu_trace_end_render_pass(struct tu_cmd_buffer *cmd, bool gmem,
       cmd->state.rp.lrz_write_disable_reason
          ? cmd->state.rp.lrz_write_disable_reason
          : "",
-      lrz_write_disabled_at_draw, addr, bin_info);
+      lrz_write_disabled_at_draw,
+      cmd->state.lrz.image_view ? (uintptr_t) cmd->state.lrz.image_view->image : 0,
+      cmd->state.lrz.image_view ? cmd->state.lrz.image_view->view.GRAS_LRZ_VIEW_INFO : 0,
+      cmd->state.lrz.gpu_dir_set, cmd->state.lrz.prev_direction, addr, bin_info);
 }
 
 static void

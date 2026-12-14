@@ -978,6 +978,7 @@ struct ir3_shader_variant {
          bool force_linear_dispatch;
          bool round_robin_mode;
          bool writes_3d_image;
+         bool reads_grid_size;
          uint32_t local_invocation_id;
          uint32_t work_group_id;
       } cs;

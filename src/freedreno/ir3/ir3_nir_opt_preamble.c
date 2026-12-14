@@ -278,6 +278,42 @@ avoid_instr(const nir_instr *instr, const void *data)
    return intrin->intrinsic == nir_intrinsic_bindless_resource_ir3;
 }
 
+static bool
+ir3_hoist_bound_ssbo(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+   if (load->intrinsic != nir_intrinsic_load_ssbo || load->def.bit_size != 32 ||
+       load->def.num_components != 1)
+      return false;
+
+   unsigned access = nir_intrinsic_access(load);
+   if (!(access & ACCESS_CAN_REORDER) || !(access & ACCESS_NON_WRITEABLE) ||
+       (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_NON_UNIFORM)) ||
+       !ir3_bindless_resource(load->src[0]))
+      return false;
+
+   /* The descriptor is valid whenever this dispatch has invocations. ISAM.V
+    * bounds-checks the separate byte offset. Keep the original access flags
+    * so an empty dispatch cannot run this read in an early preamble.
+    */
+   nir_def *desc = load->src[0].ssa;
+   nir_block *entry = nir_start_block(nir_cf_node_get_function(&instr->block->cf_node));
+   nir_foreach_use_including_if (use, desc) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->block != entry || parent->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *other = nir_instr_as_intrinsic(parent);
+      if (other->intrinsic == nir_intrinsic_load_ssbo && use == &other->src[0] &&
+          (nir_intrinsic_access(other) & ACCESS_CAN_REORDER))
+         return true;
+   }
+   return false;
+}
+
 bool
 ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
 {
@@ -304,6 +340,8 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
       .preamble_storage_size[nir_preamble_class_general] = max_size,
       .instr_cost_cb = instr_cost,
       .avoid_instr_cb = avoid_instr,
+      .can_hoist_cb = v->type == MESA_SHADER_COMPUTE && v->compiler->gen == 8 &&
+                      v->compiler->info->props.has_isam_v ? ir3_hoist_bound_ssbo : NULL,
       .rewrite_cost_cb = rewrite_cost,
       .cb_data = v,
    };

@@ -9344,7 +9344,12 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
       }
    }
 
-   uint32_t vs_params_size = 0;
+   /* This UBO state replaces the empty state that invalidated VS
+    * constants after a direct draw. Keep that invalidation in the IB.
+    */
+   const bool refresh = cmd->device->physical_device->info->chip == A8XX &&
+                        !ir3_a850_draw_param_sysvals && indirect && need_ubo && offset;
+   uint32_t vs_params_size = refresh ? 2 : 0;
    if (!indirect)
       vs_params_size += 3; /* VFD regs (3) */
    if (offset) {
@@ -9361,6 +9366,8 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
       return;
    }
 
+   if (refresh)
+      tu_cs_emit_regs(&cs, SP_UPDATE_CNTL(A8XX, .vs_state = true));
    if (!indirect) {
       tu_cs_emit_regs(&cs,
                       A6XX_VFD_INDEX_OFFSET(vertex_offset),
@@ -10395,7 +10402,15 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
 
       uint64_t iova = 0;
 
-      if (!info->indirect) {
+      /* Only the first vec4 depends on indirect arguments. The dispatch
+       * packet itself still reads the grid dimensions from the GPU buffer.
+       */
+      const bool static_params =
+         CHIP >= A8XX && variant->type == MESA_SHADER_COMPUTE &&
+         !info->unaligned && !variant->cs.reads_grid_size &&
+         num_consts > IR3_DP_CS(base_group_x) &&
+         num_consts <= IR3_DP_CS(workgroup_id_x);
+      if (!info->indirect || static_params) {
          struct ir3_driver_params_cs driver_params =
             build_driver_params_cs(variant, info);
 
@@ -10622,8 +10637,13 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
     */
    tu_emit_cache_flush<CHIP>(cmd);
 
-   /* note: no reason to have this in a separate IB */
-   tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
+   if (CHIP >= A8XX) {
+      tu_emit_cs_consts<CHIP>(
+         cmd, cs, shader,
+         tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
+   } else {
+      tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
+   }
 
    tu_emit_compute_driver_params<CHIP>(cmd, cs, shader, info);
 

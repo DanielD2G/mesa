@@ -3767,7 +3767,7 @@ tu_lower_nir(struct tu_device *dev,
       }
 
       const struct nir_lower_compute_system_values_options compute_sysval_options = {
-         .has_base_workgroup_id = true,
+         .has_base_workgroup_id = !key->zero_dispatch_base,
       };
       NIR_PASS(_, nir, nir_lower_compute_system_values,
                &compute_sysval_options);

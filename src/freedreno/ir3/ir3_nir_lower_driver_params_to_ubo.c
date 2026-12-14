@@ -99,6 +99,10 @@ lower_driver_param_to_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *in)
          return false;
       }
 
+      if (v->type == MESA_SHADER_COMPUTE &&
+          param_info.offset < IR3_DP_CS(base_group_x))
+         v->cs.reads_grid_size = true;
+
       result = load_driver_params_ubo(b, v, components, param_info.offset);
    }
    }

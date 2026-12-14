@@ -271,7 +271,8 @@ can_move_instr(nir_instr *instr, opt_preamble_ctx *ctx)
     * needed since the control flow will be reconstructed in the preamble. But
     * if we are not, we must be able to speculate instructions to move them.
     */
-   if (ctx->nonuniform_cf_nesting > 0 && !instr_can_speculate(instr))
+   if (ctx->nonuniform_cf_nesting > 0 && !instr_can_speculate(instr) &&
+       !(ctx->options->can_hoist_cb && ctx->options->can_hoist_cb(instr, ctx->options->cb_data)))
       return false;
 
    switch (instr->type) {

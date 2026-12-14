@@ -5113,6 +5113,8 @@ tu_compute_pipeline_create(VkDevice device,
 
    struct tu_shader_key key = { };
    key.version = dev->instance->drirc.misc.override_compute_shader_version;
+   key.zero_dispatch_base = CHIP >= A8XX &&
+                            !(flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT);
    bool allow_varying_subgroup_size =
       (stage_info->flags &
        VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT);

@@ -7544,6 +7544,11 @@ typedef struct nir_opt_preamble_options {
     */
    nir_instr_filter_cb avoid_instr_cb;
 
+   /* Extra operations safe to execute once there is a live invocation.
+    * Does not grant permission to run them in a speculative early preamble.
+    */
+   nir_instr_filter_cb can_hoist_cb;
+
    const void *cb_data;
 } nir_opt_preamble_options;
 

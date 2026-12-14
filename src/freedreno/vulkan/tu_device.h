@@ -160,7 +160,8 @@ struct tu_physical_device
       bool allow_oob_indirect_ubo_loads : 1;
       bool no_multi_pos : 1;
       bool compute_round_robin : 1;
-      uint32_t padding : 27;
+      bool a2_alpha_fixup : 1;
+      uint32_t padding : 26;
    } compiler_options;
 
    struct {
@@ -318,6 +319,10 @@ struct tu_device
    uint32_t device_idx;
    int fd;
 
+   /* Indexed-draw split for the Cyberpunk 2077 hang workaround. */
+   bool split_indexed_draws;
+   uint32_t indexed_draw_chunk;
+
    struct ir3_compiler *compiler;
 
    /* Backup in-memory cache to be used if the app doesn't provide one */
@@ -376,6 +381,9 @@ struct tu_device
 
    /* Lazily allocated, protected by the device mutex. */
    struct tu_bo *tess_bo;
+
+   struct tu_bo *mesh_ring;
+   struct tu_shader *mesh_setup;
 
    struct ir3_shader_variant *global_shader_variants[GLOBAL_SH_COUNT];
    struct ir3_shader *global_shaders[GLOBAL_SH_COUNT];
@@ -543,6 +551,8 @@ struct tu_device_memory
 
    /* for dedicated allocations */
    struct tu_image *image;
+
+   uint64_t display_buffer_id;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(tu_device_memory, vk.base, VkDeviceMemory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)

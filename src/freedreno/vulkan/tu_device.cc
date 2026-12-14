@@ -52,6 +52,9 @@
 #include "tu_rmv.h"
 #include "tu_tracepoints.h"
 #include "tu_wsi.h"
+#include "util/simple_mtx.h"
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #ifdef TU_WSI_PLATFORM
 #include "wsi_common.h"
@@ -99,6 +102,10 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
 
    device->compiler_options.allow_oob_indirect_ubo_loads =
       device->instance->drirc.misc.allow_oob_indirect_ubo_loads;
+
+   device->compiler_options.a2_alpha_fixup =
+      fd_dev_gen(&device->dev_id) >= 8 && strcmp(instance->knl->name, "kgsl") == 0 &&
+      instance->drirc.misc.fix_a2_alpha_precision;
 
    /* Note: IR3_SHADER_DEBUG also affects compilation, but it's not
     * initialized until after compiler creation so we have to add it to the
@@ -199,11 +206,25 @@ is_kgsl(struct tu_instance *instance)
    return strcmp(instance->knl->name, "kgsl") == 0;
 }
 
+static bool
+tu_has_mesh_shader(const struct tu_physical_device *device)
+{
+   return device->info->chip >= 7 &&
+          device->info->cs_shared_mem_size >= 32 * 1024;
+}
+
 static uint32_t
 tu_subgroup_size(const struct tu_physical_device *device)
 {
    return device->info->threadsize_base *
           (device->expose_double_threadsize ? 2 : 1);
+}
+
+static uint32_t
+tu_min_subgroup_size(const struct tu_physical_device *device)
+{
+   return device->info->threadsize_base /
+          (device->info->props.has_getfiberid ? 2 : 1);
 }
 
 static void
@@ -373,12 +394,13 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
+      .EXT_mesh_shader = tu_has_mesh_shader(device),
       .EXT_multi_draw = true,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
       .EXT_nested_command_buffer = true,
       .EXT_non_seamless_cube_map = true,
-      .EXT_physical_device_drm = !is_kgsl(device->instance),
+      .EXT_physical_device_drm = !is_kgsl(device->instance) || device->has_local,
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_robustness = true,
@@ -829,6 +851,12 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->memoryMapRangePlaced = false;
    features->memoryUnmapReserve = true;
 
+   features->taskShader = tu_has_mesh_shader(pdevice);
+   features->meshShader = tu_has_mesh_shader(pdevice);
+   features->multiviewMeshShader = false;
+   features->primitiveFragmentShadingRateMeshShader = false;
+   features->meshShaderQueries = false;
+
    /* VK_EXT_multi_draw */
    features->multiDraw = true;
 
@@ -993,6 +1021,10 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
                                     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR |
                                     VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
                                     VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+   if (tu_has_mesh_shader(pdevice)) {
+      p->subgroupSupportedStages |=
+         VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   }
    if (pdevice->info->props.has_getfiberid) {
       p->subgroupSupportedStages |= VK_SHADER_STAGE_ALL_GRAPHICS;
       p->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_QUAD_BIT;
@@ -1118,18 +1150,19 @@ static void
 tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
                                       struct vk_properties *p)
 {
-   p->minSubgroupSize = pdevice->info->threadsize_base;
+   p->minSubgroupSize = tu_min_subgroup_size(pdevice);
    p->maxSubgroupSize = tu_subgroup_size(pdevice);
-   p->maxComputeWorkgroupSubgroups = pdevice->info->max_wg_waves;
+   p->maxComputeWorkgroupSubgroups = pdevice->info->max_wg_waves *
+      pdevice->info->threadsize_base / p->minSubgroupSize;
    /* Only compute and fragment shaders can run with a doubled wave size, the
-    * geometry stages always run at threadsize_base.  So when we expose more
-    * than one possible subgroup size we can't honor a required subgroup size
-    * in those stages.
+    * geometry stages always run at threadsize_base.  So when we expose the
+    * doubled size we can't honor a required subgroup size in those stages.
     */
    p->requiredSubgroupSizeStages =
-      p->minSubgroupSize == p->maxSubgroupSize
+      !pdevice->expose_double_threadsize
          ? VK_SHADER_STAGE_ALL
-         : (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+         : (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT);
 
    p->maxInlineUniformBlockSize = MAX_INLINE_UBO_RANGE;
    p->maxPerStageDescriptorInlineUniformBlocks = MAX_INLINE_UBOS;
@@ -1461,6 +1494,43 @@ tu_get_properties(struct tu_physical_device *pdevice,
    /* VK_EXT_map_memory_placed */
    os_get_page_size(&os_page_size);
    props->minPlacedMemoryMapAlignment = os_page_size;
+
+   props->maxTaskWorkGroupTotalCount = 1u << 22;
+   props->maxTaskWorkGroupCount[0] = 65535;
+   props->maxTaskWorkGroupCount[1] = 65535;
+   props->maxTaskWorkGroupCount[2] = 65535;
+   props->maxTaskWorkGroupInvocations = 128;
+   props->maxTaskWorkGroupSize[0] = 128;
+   props->maxTaskWorkGroupSize[1] = 128;
+   props->maxTaskWorkGroupSize[2] = 128;
+   props->maxTaskPayloadSize = 16384;
+   props->maxTaskSharedMemorySize = 32768;
+   props->maxTaskPayloadAndSharedMemorySize = 32768;
+   props->maxMeshWorkGroupTotalCount = 1u << 22;
+   props->maxMeshWorkGroupCount[0] = 65535;
+   props->maxMeshWorkGroupCount[1] = 65535;
+   props->maxMeshWorkGroupCount[2] = 65535;
+   props->maxMeshWorkGroupInvocations = 128;
+   props->maxMeshWorkGroupSize[0] = 128;
+   props->maxMeshWorkGroupSize[1] = 128;
+   props->maxMeshWorkGroupSize[2] = 128;
+   props->maxMeshSharedMemorySize = 28672;
+   props->maxMeshPayloadAndSharedMemorySize = 16384 + 28672;
+   props->maxMeshOutputMemorySize = 32768;
+   props->maxMeshPayloadAndOutputMemorySize = 16384 + 32768;
+   props->maxMeshOutputComponents = 128;
+   props->maxMeshOutputVertices = 256;
+   props->maxMeshOutputPrimitives = 256;
+   props->maxMeshOutputLayers = 8;
+   props->maxMeshMultiviewViewCount = 1;
+   props->meshOutputPerVertexGranularity = 1;
+   props->meshOutputPerPrimitiveGranularity = 1;
+   props->maxPreferredTaskWorkGroupInvocations = 64;
+   props->maxPreferredMeshWorkGroupInvocations = 128;
+   props->prefersLocalInvocationVertexOutput = true;
+   props->prefersLocalInvocationPrimitiveOutput = true;
+   props->prefersCompactVertexOutput = true;
+   props->prefersCompactPrimitiveOutput = true;
 
    /* VK_EXT_multi_draw */
    props->maxMultiDrawCount = 2048;
@@ -2956,6 +3026,24 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
+
+   {
+      const bool split_default =
+         physical_device->info->props.has_indexed_draw_split_quirk &&
+         physical_device->instance->drirc.misc.split_indexed_draws;
+      device->split_indexed_draws =
+         physical_device->info->chip >= A8XX &&
+         debug_get_bool_option("TU_DIAGNOSTIC_SPLIT_INDEXED", split_default);
+      int64_t chunk = debug_get_num_option("TU_DIAGNOSTIC_INDEXED_CHUNK",
+                                           split_default ? 6144 : 1536);
+      chunk = CLAMP(chunk, 3, 49152);
+      device->indexed_draw_chunk = (uint32_t) (chunk / 3 * 3);
+      if (TU_DEBUG(STARTUP))
+         mesa_logi("Indexed draw split: %s, chunk=%u, application default=%s",
+                   device->split_indexed_draws ? "enabled" : "disabled",
+                   device->indexed_draw_chunk,
+                   split_default ? "enabled" : "disabled");
+   }
    device->vm_bind_fence_fd = -1;
 
    result = tu_drm_device_init(device);
@@ -3418,6 +3506,11 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    tu_destroy_empty_shaders(device);
 
+   if (device->mesh_setup)
+      vk_pipeline_cache_object_unref(&device->vk, &device->mesh_setup->base);
+   if (device->mesh_ring)
+      tu_bo_finish(device, device->mesh_ring);
+
    tu_destroy_dynamic_rendering(device);
 
    vk_meta_device_finish(&device->vk, &device->meta);
@@ -3741,6 +3834,201 @@ tu_memory_emit_report(struct tu_device *device,
       reinterpret_cast<uintptr_t>(mem), 0 /* heap_index */);
 }
 
+#define TU_DISPLAY_BUFFER_MAGIC 0x42444444u
+#define TU_DISPLAY_BUFFER_VERSION 1u
+#define TU_DISPLAY_BUFFER_ALLOC 1u
+#define TU_DISPLAY_BUFFER_FREE 2u
+
+struct tu_display_buffer_request {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t op;
+   uint32_t width;
+   uint32_t height;
+   uint32_t format;
+   uint32_t stride;
+   uint32_t offset;
+   uint64_t size;
+   uint64_t id;
+   uint64_t modifier;
+};
+
+struct tu_display_buffer_reply {
+   uint32_t magic;
+   uint32_t status;
+   uint64_t id;
+   uint64_t size;
+};
+
+static simple_mtx_t tu_display_buffer_lock = SIMPLE_MTX_INITIALIZER;
+static int tu_display_buffer_socket = -1;
+static bool tu_display_buffer_absent;
+
+static int
+tu_display_buffer_connect(void)
+{
+   if (tu_display_buffer_socket >= 0)
+      return tu_display_buffer_socket;
+   if (tu_display_buffer_absent)
+      return -1;
+
+   const char *dir = getenv("XDG_RUNTIME_DIR");
+   struct sockaddr_un addr = { .sun_family = AF_UNIX };
+   if (!dir || snprintf(addr.sun_path, sizeof(addr.sun_path),
+                        "%s/droiddeck-display-buffers", dir) >=
+                  (int) sizeof(addr.sun_path)) {
+      tu_display_buffer_absent = true;
+      return -1;
+   }
+
+   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+   if (fd < 0)
+      return -1;
+
+   struct timeval timeout = { .tv_sec = 2 };
+   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+   if (connect(fd, (struct sockaddr *) &addr, sizeof(addr)) != 0) {
+      close(fd);
+      tu_display_buffer_absent = true;
+      return -1;
+   }
+
+   struct ucred peer;
+   socklen_t peer_size = sizeof(peer);
+   if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0 ||
+       peer.pid == getpid()) {
+      close(fd);
+      tu_display_buffer_absent = true;
+      return -1;
+   }
+
+   tu_display_buffer_socket = fd;
+   return fd;
+}
+
+static void
+tu_display_buffer_drop(void)
+{
+   close(tu_display_buffer_socket);
+   tu_display_buffer_socket = -1;
+}
+
+static uint32_t
+tu_display_buffer_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      return DRM_FORMAT_ABGR8888;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      return DRM_FORMAT_ARGB8888;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return DRM_FORMAT_ABGR2101010;
+   default:
+      return 0;
+   }
+}
+
+static int
+tu_display_buffer_alloc(const struct tu_image *image, uint64_t size,
+                        uint64_t *id)
+{
+   const struct fdl_layout *layout = &image->layout[0];
+   const uint32_t format = tu_display_buffer_format(image->vk.format);
+   const bool compressed = layout->ubwc &&
+                           fdl_tile_mode(layout, 0) == TILE6_3 &&
+                           layout->ubwc_slices[0].offset == 0 &&
+                           layout->slices[0].offset == layout->ubwc_layer_size;
+   const bool linear = !layout->ubwc && layout->tile_mode == TILE6_LINEAR &&
+                       layout->slices[0].offset == 0;
+
+   if (!format || image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       !(image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT)) ||
+       (!compressed && !linear) || layout->cpp != 4 || size < layout->size)
+      return -1;
+
+   struct tu_display_buffer_request request = {
+      .magic = TU_DISPLAY_BUFFER_MAGIC,
+      .version = TU_DISPLAY_BUFFER_VERSION,
+      .op = TU_DISPLAY_BUFFER_ALLOC,
+      .width = image->vk.extent.width,
+      .height = image->vk.extent.height,
+      .format = format,
+      .stride = fdl_pitch(layout, 0),
+      .offset = layout->slices[0].offset,
+      .size = size,
+      .modifier = compressed ? DRM_FORMAT_MOD_QCOM_COMPRESSED
+                             : DRM_FORMAT_MOD_LINEAR,
+   };
+   struct tu_display_buffer_reply reply = {};
+   char control[CMSG_SPACE(sizeof(int))] = {};
+   struct iovec iov = { .iov_base = &reply, .iov_len = sizeof(reply) };
+   struct msghdr msg = {
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+      .msg_control = control,
+      .msg_controllen = sizeof(control),
+   };
+   int buffer = -1;
+
+   simple_mtx_lock(&tu_display_buffer_lock);
+   int fd = tu_display_buffer_connect();
+   if (fd >= 0) {
+      ssize_t n = send(fd, &request, sizeof(request), MSG_NOSIGNAL);
+      if (n == (ssize_t) sizeof(request)) {
+         do {
+            n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+         } while (n < 0 && errno == EINTR);
+      }
+      for (struct cmsghdr *c = n >= 0 ? CMSG_FIRSTHDR(&msg) : NULL; c;
+           c = CMSG_NXTHDR(&msg, c)) {
+         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+             c->cmsg_len == CMSG_LEN(sizeof(int)))
+            memcpy(&buffer, CMSG_DATA(c), sizeof(int));
+      }
+      if (n != (ssize_t) sizeof(reply) ||
+          reply.magic != TU_DISPLAY_BUFFER_MAGIC) {
+         tu_display_buffer_drop();
+         if (buffer >= 0)
+            close(buffer);
+         buffer = -1;
+      } else if (reply.status != 0 || reply.size < size) {
+         if (buffer >= 0)
+            close(buffer);
+         buffer = -1;
+      }
+   }
+   simple_mtx_unlock(&tu_display_buffer_lock);
+
+   if (buffer >= 0)
+      *id = reply.id;
+   return buffer;
+}
+
+static void
+tu_display_buffer_free(uint64_t id)
+{
+   struct tu_display_buffer_request request = {
+      .magic = TU_DISPLAY_BUFFER_MAGIC,
+      .version = TU_DISPLAY_BUFFER_VERSION,
+      .op = TU_DISPLAY_BUFFER_FREE,
+      .id = id,
+   };
+
+   simple_mtx_lock(&tu_display_buffer_lock);
+   if (tu_display_buffer_socket >= 0 &&
+       send(tu_display_buffer_socket, &request, sizeof(request),
+            MSG_NOSIGNAL) != (ssize_t) sizeof(request))
+      tu_display_buffer_drop();
+   simple_mtx_unlock(&tu_display_buffer_lock);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_AllocateMemory(VkDevice _device,
                   const VkMemoryAllocateInfo *pAllocateInfo,
@@ -3847,10 +4135,36 @@ tu_AllocateMemory(VkDevice _device,
       VkMemoryPropertyFlags mem_property =
          device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
 
-      result = _tu_init_memory(device, mem, mem_property, alloc_flags,
-                               pAllocateInfo->allocationSize, alignment,
-                               client_address,
-                               name);
+      const VkMemoryDedicatedAllocateInfo *display_info =
+         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+      int display_buffer = -1;
+      if (is_kgsl(device->instance) && display_info &&
+          display_info->image != VK_NULL_HANDLE && export_info &&
+          (export_info->handleTypes &
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
+          !client_address &&
+          !(mem_property & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))
+         display_buffer = tu_display_buffer_alloc(
+            tu_image_from_handle(display_info->image),
+            pAllocateInfo->allocationSize, &mem->display_buffer_id);
+
+      if (display_buffer >= 0) {
+         result = tu_bo_init_dmabuf(device, &mem->bo,
+                                    pAllocateInfo->allocationSize, alignment,
+                                    TU_BO_ALLOC_NO_FLAGS, display_buffer);
+         close(display_buffer);
+         if (result != VK_SUCCESS) {
+            tu_display_buffer_free(mem->display_buffer_id);
+            mem->display_buffer_id = 0;
+            display_buffer = -1;
+         }
+      }
+
+      if (display_buffer < 0)
+         result = _tu_init_memory(device, mem, mem_property, alloc_flags,
+                                  pAllocateInfo->allocationSize, alignment,
+                                  client_address,
+                                  name);
    }
 
    if (result == VK_SUCCESS && !mem->lazy) {
@@ -3975,6 +4289,9 @@ tu_FreeMemory(VkDevice _device,
    TU_RMV(resource_destroy, device, mem);
 
    tu_memory_emit_report(device, mem, /* alloc_info */ NULL, VK_SUCCESS);
+
+   if (mem->display_buffer_id)
+      tu_display_buffer_free(mem->display_buffer_id);
 
    _tu_destroy_memory(device, mem);
 

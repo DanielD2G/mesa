@@ -753,6 +753,56 @@ ir3_nir_min_lod_workaround(nir_shader *shader)
       nir_metadata_control_flow, NULL);
 }
 
+static bool
+ir3_nir_lower_cube_coord_cb(struct nir_builder *b, nir_tex_instr *tex,
+                            void *_data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
+      return false;
+
+   int src_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (src_idx < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *coord = tex->src[src_idx].src.ssa;
+   unsigned bit_size = coord->bit_size;
+   nir_def *dir = nir_trim_vector(b, coord, 3);
+   nir_def *max = nir_imm_floatN_t(b, bit_size == 16 ? 65504.0 : FLT_MAX,
+                                   bit_size);
+
+   dir = nir_bcsel(b, nir_fisnan(b, dir), nir_imm_zero(b, 3, bit_size), dir);
+   dir = nir_fclamp(b, dir, nir_fneg(b, max), max);
+
+   nir_def *abs = nir_fabs(b, dir);
+   nir_def *major = nir_fmax(b, nir_fmax(b, nir_channel(b, abs, 0),
+                                         nir_channel(b, abs, 1)),
+                             nir_channel(b, abs, 2));
+   nir_def *z = nir_bcsel(b, nir_feq_imm(b, major, 0.0),
+                          nir_imm_floatN_t(b, 1.0, bit_size),
+                          nir_channel(b, dir, 2));
+
+   nir_def *comps[4] = {
+      nir_channel(b, dir, 0),
+      nir_channel(b, dir, 1),
+      z,
+   };
+   if (coord->num_components > 3)
+      comps[3] = nir_channel(b, coord, 3);
+
+   nir_src_rewrite(&tex->src[src_idx].src,
+                   nir_vec(b, comps, coord->num_components));
+   return true;
+}
+
+static bool
+ir3_nir_lower_cube_coord(nir_shader *shader)
+{
+   return nir_shader_tex_pass(shader, ir3_nir_lower_cube_coord_cb,
+                              nir_metadata_control_flow, NULL);
+}
+
 void
 ir3_finalize_nir(struct ir3_compiler *compiler,
                  const struct ir3_shader_nir_options *options,
@@ -822,6 +872,9 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
 
    NIR_PASS(_, s, ir3_nir_lower_sparse_residency);
    NIR_PASS(_, s, ir3_nir_min_lod_workaround);
+
+   if (compiler->info->props.cube_coord_hang_quirk)
+      NIR_PASS(_, s, ir3_nir_lower_cube_coord);
 
    /* for opencl kernels, TPL1_MODE_CNTL should be configured for
     * isammode=CL and .arraycoordroundmode = ROUND_NEAREST_EVEN,
@@ -1003,6 +1056,49 @@ lower_subgroup_id(nir_builder *b, nir_instr *instr, void *_shader)
 }
 
 static bool
+ir3_nir_cs_reads_fiber_order(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_ballot:
+            case nir_intrinsic_ballot_relaxed:
+            case nir_intrinsic_inverse_ballot:
+            case nir_intrinsic_elect:
+            case nir_intrinsic_first_invocation:
+            case nir_intrinsic_last_invocation:
+            case nir_intrinsic_read_invocation:
+            case nir_intrinsic_read_invocation_cond_ir3:
+            case nir_intrinsic_read_getlast_ir3:
+            case nir_intrinsic_shuffle:
+            case nir_intrinsic_shuffle_xor:
+            case nir_intrinsic_shuffle_up:
+            case nir_intrinsic_shuffle_down:
+            case nir_intrinsic_shuffle_xor_uniform_ir3:
+            case nir_intrinsic_shuffle_up_uniform_ir3:
+            case nir_intrinsic_shuffle_down_uniform_ir3:
+            case nir_intrinsic_rotate:
+            case nir_intrinsic_inclusive_scan:
+            case nir_intrinsic_exclusive_scan:
+            case nir_intrinsic_reduce_clusters_ir3:
+            case nir_intrinsic_inclusive_scan_clusters_ir3:
+            case nir_intrinsic_exclusive_scan_clusters_ir3:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
 ir3_nir_lower_subgroup_id_cs(nir_shader *nir, struct ir3_shader *shader)
 {
    return nir_shader_lower_instructions(nir, lower_subgroup_id_filter,
@@ -1099,6 +1195,9 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
        * it here. Beyond this point nir_intrinsic_load_subgroup_size will return
        * the "real" subgroup size.
        */
+      if (shader->options.api_wavesize == IR3_HALF_ONLY)
+         OPT(s, ir3_nir_lower_half_subgroups);
+
       unsigned subgroup_size = 0, max_subgroup_size = 0;
       ir3_shader_get_subgroup_size(compiler, &shader->options, s->info.stage,
                                    &subgroup_size, &max_subgroup_size);
@@ -1140,6 +1239,11 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
       NIR_PASS(progress, s, ir3_nir_lower_subgroup_id_cs, shader);
 
       if (s->info.derivative_group == DERIVATIVE_GROUP_LINEAR)
+         shader->cs.force_linear_dispatch = true;
+
+      if (compiler->dev_id->chip_id == UINT64_C(0x44051431) &&
+          s->info.derivative_group == DERIVATIVE_GROUP_NONE &&
+          ir3_nir_cs_reads_fiber_order(s))
          shader->cs.force_linear_dispatch = true;
 
       /* ir3_nir_lower_subgroup_id_cs creates extra compute intrinsics which
@@ -1828,6 +1932,12 @@ ir3_get_driver_param_info(const nir_shader *shader,
                           struct driver_param_info *param_info)
 {
    param_info->extra_size = 0;
+   if (ir3_a850_draw_param_sysvals && shader->info.stage == MESA_SHADER_VERTEX &&
+       (intr->intrinsic == nir_intrinsic_load_base_vertex ||
+        intr->intrinsic == nir_intrinsic_load_first_vertex ||
+        intr->intrinsic == nir_intrinsic_load_base_instance ||
+        intr->intrinsic == nir_intrinsic_load_draw_id))
+      return false;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_base_workgroup_id:
       param_info->offset = IR3_DP_CS(base_group_x);

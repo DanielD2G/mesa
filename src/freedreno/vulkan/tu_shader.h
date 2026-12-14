@@ -14,6 +14,7 @@
 
 #include "tu_cs.h"
 #include "tu_descriptor_set.h"
+#include "tu_mesh.h"
 #include "tu_suballoc.h"
 
 struct tu_inline_ubo
@@ -24,6 +25,8 @@ struct tu_inline_ubo
 
    /* If true, push the base address instead */
    bool push_address;
+
+   bool mesh_ring;
 
    /* Push it to this location in the const file, in vec4s */
    unsigned const_offset_vec4;
@@ -49,7 +52,7 @@ struct tu_const_state
    struct tu_push_constant_range push_consts;
    uint32_t dynamic_offset_loc;
    unsigned num_inline_ubos;
-   struct tu_inline_ubo ubos[MAX_INLINE_UBOS];
+   struct tu_inline_ubo ubos[MAX_INLINE_UBOS + 1];
    uint32_t num_bindless_base_addresses;
    uint32_t bindless_base_const_offset_vec4;
 
@@ -77,14 +80,14 @@ struct tu_shader
 
    struct tu_const_state const_state;
    uint32_t view_mask;
-   uint8_t active_desc_sets;
+   uint32_t active_desc_sets;
 
    /* The dynamic buffer descriptor size for descriptor sets that we know
     * about. This is used when linking to piece together the sizes and from
     * there calculate the offsets. It's -1 if we don't know because the
     * descriptor set layout is NULL.
     */
-   int dynamic_descriptor_sizes[MAX_SETS];
+   int dynamic_descriptor_sizes[TU_MAX_API_SETS];
 
    /* For all shader types other than FS, store whether the viewport was
     * rewritten to equal the layer.
@@ -123,6 +126,8 @@ struct tu_shader
           */
          bool read_only_input_attachments;
       } fs;
+
+      struct tu_mesh_state mesh;
    };
 };
 
@@ -154,6 +159,7 @@ struct tu_shader_key {
  */
 struct tu_shader_info {
    bool per_layer_viewport;
+   struct tu_mesh_state mesh;
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
@@ -176,6 +182,13 @@ tu_nir_lower_ray_queries(nir_shader *nir);
 
 bool
 tu_nir_lower_demote_samples(nir_shader *nir);
+
+nir_def *
+tu_build_desc_set_base(nir_builder *b,
+                       nir_intrinsic_instr *bindless,
+                       struct tu_shader *shader,
+                       bool load_shader_consts_via_preamble,
+                       const struct ir3_const_allocations *const_allocs);
 
 nir_shader *
 tu_spirv_to_nir(struct tu_device *dev,
@@ -270,6 +283,9 @@ tu_init_empty_shaders(struct tu_device *device);
 
 void
 tu_destroy_empty_shaders(struct tu_device *device);
+
+VkResult
+tu_init_mesh_shading(struct tu_device *device);
 
 void
 tu_shader_destroy(struct tu_device *dev,

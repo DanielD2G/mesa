@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="droiddeck_game_frame_acquire_v1">
+  <interface name="droiddeck_game_frame_acquire_v1" version="1">
+    <description summary="acquire fence for a nested game surface">
+      This opt-in interface accompanies the next commit with a new buffer.
+      Submit the request after attaching the matching buffer and before
+      committing the surface. Clients must omit the request when no sync_file
+      is available. This interface does not change wl_buffer release semantics.
+    </description>
+    <request name="set_acquire_fence">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="buffer" type="object" interface="wl_buffer"/>
+      <arg name="fence" type="fd"/>
+    </request>
+  </interface>
+</protocol>

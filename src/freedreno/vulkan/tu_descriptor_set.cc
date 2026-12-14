@@ -555,7 +555,26 @@ tu_pipeline_layout_init(struct tu_pipeline_layout *layout)
    _mesa_blake3_update(&ctx, &layout->num_sets, sizeof(layout->num_sets));
    _mesa_blake3_update(&ctx, &layout->push_constant_size,
                      sizeof(layout->push_constant_size));
+   if (layout->num_api_sets != layout->num_sets ||
+       layout->slot_mask != BITFIELD_MASK(layout->num_sets)) {
+      _mesa_blake3_update(&ctx, &layout->num_api_sets,
+                          sizeof(layout->num_api_sets));
+      _mesa_blake3_update(&ctx, &layout->api_set_mask,
+                          sizeof(layout->api_set_mask));
+      _mesa_blake3_update(&ctx, &layout->slot_mask,
+                          sizeof(layout->slot_mask));
+   }
    _mesa_blake3_final(&ctx, layout->blake3);
+}
+
+static void
+tu_pipeline_layout_unref_sets(struct tu_device *device,
+                              struct tu_pipeline_layout *layout)
+{
+   for (uint32_t i = 0; i < layout->num_sets; i++) {
+      if (layout->set[i].layout)
+         vk_descriptor_set_layout_unref(&device->vk, &layout->set[i].layout->vk);
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -576,15 +595,44 @@ tu_CreatePipelineLayout(VkDevice _device,
    if (layout == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   layout->num_sets = pCreateInfo->setLayoutCount;
+   if (pCreateInfo->setLayoutCount > TU_MAX_API_SETS) {
+      vk_object_free(&device->vk, pAllocator, layout);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   const bool independent_sets =
+      pCreateInfo->flags & VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+   const uint32_t usable_sets =
+      MIN2(device->physical_device->usable_sets, MAX_SETS);
+
+   layout->num_sets = 0;
+   layout->num_api_sets = pCreateInfo->setLayoutCount;
+   layout->api_set_mask = 0;
+   layout->slot_mask = 0;
    for (uint32_t set = 0; set < pCreateInfo->setLayoutCount; set++) {
       VK_FROM_HANDLE(tu_descriptor_set_layout, set_layout,
                      pCreateInfo->pSetLayouts[set]);
 
-      assert(set < device->physical_device->usable_sets);
-      layout->set[set].layout = set_layout;
+      if (!independent_sets && set_layout && set_layout->binding_count == 0)
+         continue;
+
+      const bool needs_slot =
+         independent_sets || tu_descriptor_set_layout_needs_slot(set_layout);
+
+      if (needs_slot &&
+          tu_pipeline_layout_num_slots(layout) >= usable_sets) {
+         tu_pipeline_layout_unref_sets(device, layout);
+         vk_object_free(&device->vk, pAllocator, layout);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      if (needs_slot)
+         layout->slot_mask |= BITFIELD_BIT(layout->num_sets);
+      layout->set[layout->num_sets].layout = set_layout;
       if (set_layout)
          vk_descriptor_set_layout_ref(&set_layout->vk);
+      layout->num_sets++;
+      layout->api_set_mask |= BITFIELD_BIT(set);
    }
 
    layout->push_constant_size = 0;
@@ -615,10 +663,7 @@ tu_DestroyPipelineLayout(VkDevice _device,
    if (!pipeline_layout)
       return;
 
-   for (uint32_t i = 0; i < pipeline_layout->num_sets; i++) {
-      if (pipeline_layout->set[i].layout)
-         vk_descriptor_set_layout_unref(&device->vk, &pipeline_layout->set[i].layout->vk);
-   }
+   tu_pipeline_layout_unref_sets(device, pipeline_layout);
 
    vk_object_free(&device->vk, pAllocator, pipeline_layout);
 }
@@ -1633,7 +1678,7 @@ tu_CreateDescriptorUpdateTemplate(
 {
    VK_FROM_HANDLE(tu_device, device, _device);
    struct tu_descriptor_set_layout *set_layout = NULL;
-   const uint32_t entry_count = pCreateInfo->descriptorUpdateEntryCount;
+   uint32_t entry_count = pCreateInfo->descriptorUpdateEntryCount;
    uint32_t dst_entry_count = 0;
    uint32_t immutable_sampler_count = 0;
 
@@ -1643,13 +1688,16 @@ tu_CreateDescriptorUpdateTemplate(
       /* descriptorSetLayout should be ignored for push descriptors
        * and instead it refers to pipelineLayout and set.
        */
-      assert(pCreateInfo->set < device->physical_device->usable_sets);
-      set_layout = pipeline_layout->set[pCreateInfo->set].layout;
+      set_layout =
+         tu_pipeline_layout_set_layout(pipeline_layout, pCreateInfo->set);
    } else {
       VK_FROM_HANDLE(tu_descriptor_set_layout, _set_layout,
                      pCreateInfo->descriptorSetLayout);
       set_layout = _set_layout;
    }
+
+   if (!set_layout)
+      entry_count = 0;
 
    for (uint32_t i = 0; i < entry_count; i++) {
       const VkDescriptorUpdateTemplateEntry *entry = &pCreateInfo->pDescriptorUpdateEntries[i];

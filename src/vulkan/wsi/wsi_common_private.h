@@ -178,6 +178,9 @@ struct wsi_image {
    bool acquired;
    uint64_t present_serial;
 
+   VkSemaphore dd_acquire_semaphore;
+   bool dd_acquire_reusable;
+
    struct wsi_image_explicit_sync_timeline explicit_sync[WSI_ES_COUNT];
 
 #ifndef _WIN32
@@ -311,6 +314,11 @@ struct wsi_swapchain {
                              uint32_t image_index,
                              uint64_t present_id,
                              const VkPresentRegionKHR *damage);
+   VkResult (*queue_present_with_acquire_fd)(struct wsi_swapchain *swap_chain,
+                                             uint32_t image_index,
+                                             uint64_t present_id,
+                                             const VkPresentRegionKHR *damage,
+                                             int acquire_fd);
    VkResult (*wait_for_present)(struct wsi_swapchain *swap_chain,
                                 uint64_t present_id,
                                 uint64_t timeout);

@@ -63,14 +63,25 @@ struct tu_disable_fs
    bool valid;
 };
 
+struct tu_serialized_nir
+{
+   void *data;
+   size_t size;
+};
+
 struct tu_nir_shaders
 {
    struct vk_pipeline_cache_object base;
 
    /* This is optional, and is only filled out when a library pipeline is
     * compiled with RETAIN_LINK_TIME_OPTIMIZATION_INFO.
+    *
+    * The NIR is kept serialized. Live NIR takes a 32 KiB ralloc slab for
+    * every instruction size it uses, and an app that retains thousands of
+    * libraries (CS2 pre-warming its pipeline cache) runs out of memory
+    * mappings on Android.
     */
-   nir_shader *nir[MESA_SHADER_STAGES];
+   struct tu_serialized_nir nir[MESA_SHADER_MESH_STAGES];
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_nir_shaders_ops;
@@ -112,7 +123,7 @@ struct tu_program_state
 
       char stage_blake3[MESA_SHADER_STAGES][BLAKE3_HEX_LEN];
 
-      unsigned dynamic_descriptor_offsets[MAX_SETS];
+      unsigned dynamic_descriptor_offsets[TU_MAX_API_SETS];
 
       /* Whether any shader reads the descriptor set base addresses from
        * consts, so the consts have to be re-emitted when sets change.
@@ -168,6 +179,7 @@ struct tu_pipeline_executable {
    mesa_shader_stage stage;
 
    struct ir3_info stats;
+   uint32_t subgroup_size;
    bool is_binning;
 
    char *nir_from_spirv;
@@ -221,7 +233,7 @@ struct tu_pipeline
    /* draw states for the pipeline */
    struct tu_draw_state load_state;
 
-   struct tu_shader *shaders[MESA_SHADER_STAGES];
+   struct tu_shader *shaders[MESA_SHADER_MESH_STAGES];
 
    struct tu_program_state program;
 
@@ -246,13 +258,16 @@ struct tu_graphics_lib_pipeline {
 
    struct tu_nir_shaders *nir_shaders;
    struct {
-      nir_shader *nir;
+      struct tu_serialized_nir nir;
       struct tu_shader_key key;
-   } shaders[MESA_SHADER_FRAGMENT + 1];
+   } shaders[MESA_SHADER_MESH_STAGES];
 
    /* Used to stitch together an overall layout for the final pipeline. */
-   struct tu_descriptor_set_layout *layouts[MAX_SETS];
+   struct tu_descriptor_set_layout *layouts[TU_MAX_API_SETS];
    unsigned num_sets;
+   unsigned num_api_sets;
+   uint32_t api_set_mask;
+   uint32_t slot_mask;
    unsigned push_constant_size;
    bool independent_sets;
 };
@@ -318,6 +333,12 @@ tu6_emit_xs_config(struct tu_crb &crb,
 template <chip CHIP>
 void
 tu6_emit_shared_consts_enable(struct tu_crb &crb, bool shared_consts_enable);
+
+void
+tu6_emit_dynamic_offset(struct tu_cs *cs,
+                        const struct ir3_shader_variant *xs,
+                        const struct tu_shader *shader,
+                        const struct tu_program_state *program);
 
 template <chip CHIP>
 void

@@ -3009,18 +3009,39 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_load_base_vertex:
    case nir_intrinsic_load_first_vertex:
+      if (ir3_a850_draw_param_sysvals && ctx->so->type == MESA_SHADER_VERTEX) {
+         if (!ctx->dp_base_vertex)
+            ctx->dp_base_vertex =
+               create_sysval_input(ctx, SYSTEM_VALUE_BASE_VERTEX, 0x1);
+         dst[0] = ctx->dp_base_vertex;
+         break;
+      }
       dst[0] = create_driver_param(ctx, IR3_DP_VS(vtxid_base));
       break;
    case nir_intrinsic_load_is_indexed_draw:
       dst[0] = create_driver_param(ctx, IR3_DP_VS(is_indexed_draw));
       break;
    case nir_intrinsic_load_draw_id:
+      if (ir3_a850_draw_param_sysvals && ctx->so->type == MESA_SHADER_VERTEX) {
+         if (!ctx->dp_draw_id)
+            ctx->dp_draw_id =
+               create_sysval_input(ctx, SYSTEM_VALUE_DRAW_ID, 0x1);
+         dst[0] = ctx->dp_draw_id;
+         break;
+      }
       dst[0] = create_driver_param(ctx, IR3_DP_VS(draw_id));
       break;
    case nir_intrinsic_load_draw_id_offset_ir3:
       dst[0] = create_driver_param(ctx, IR3_DP_VS(draw_id_offset));
       break;
    case nir_intrinsic_load_base_instance:
+      if (ir3_a850_draw_param_sysvals && ctx->so->type == MESA_SHADER_VERTEX) {
+         if (!ctx->dp_base_instance)
+            ctx->dp_base_instance =
+               create_sysval_input(ctx, SYSTEM_VALUE_BASE_INSTANCE, 0x1);
+         dst[0] = ctx->dp_base_instance;
+         break;
+      }
       dst[0] = create_driver_param(ctx, IR3_DP_VS(instid_base));
       break;
    case nir_intrinsic_load_view_index: {
@@ -3598,6 +3619,13 @@ emit_undef(struct ir3_context *ctx, nir_undef_instr *undef)
  * texture fetch/sample instructions:
  */
 
+static bool
+ir3_tex_query_half_dst(struct ir3_context *ctx, type_t type)
+{
+   return ctx->compiler->dev_id->chip_id == UINT64_C(0x44051431) &&
+          type_size(type) == 32;
+}
+
 static type_t
 get_tex_dest_type(nir_tex_instr *tex)
 {
@@ -4008,6 +4036,11 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
    if (opc == OPC_GETLOD)
       type = TYPE_S32;
 
+   bool getlod_half = opc == OPC_GETLOD && tex->def.bit_size != 16 &&
+                      ir3_tex_query_half_dst(ctx, type);
+   if (getlod_half)
+      type = TYPE_S16;
+
    if (tex->op == nir_texop_txf_ms_fb) {
       compile_assert(ctx, ctx->so->type == MESA_SHADER_FRAGMENT);
 
@@ -4103,6 +4136,8 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
    } else {
       info.flags |= flags;
       sam = emit_sam(ctx, opc, info, type, MASK(ncomp), col0, col1);
+      if (getlod_half)
+         sam->dsts[0]->flags |= IR3_REG_HALF;
    }
 
    if (tex->op == nir_texop_block_match_ssd_qcom)
@@ -4189,7 +4224,8 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
 
       for (i = 0; i < 2; i++) {
          dst[i] = ir3_MUL_F(
-            b, ir3_COV(b, dst[i], TYPE_S32, half ? TYPE_F16 : TYPE_F32), 0,
+            b, ir3_COV(b, dst[i], getlod_half ? TYPE_S16 : TYPE_S32,
+                       half ? TYPE_F16 : TYPE_F32), 0,
             factor, 0);
       }
    }
@@ -4207,12 +4243,19 @@ emit_tex_info(struct ir3_context *ctx, nir_tex_instr *tex, unsigned idx)
 
    dst = ir3_get_def(ctx, &tex->def, 1);
 
-   sam = emit_sam(ctx, OPC_GETINFO, info, dst_type, 1 << idx, NULL, NULL);
+   bool half_dst = ir3_tex_query_half_dst(ctx, dst_type);
+   sam = emit_sam(ctx, OPC_GETINFO, info,
+                  half_dst ? half_type(dst_type) : dst_type, 1 << idx, NULL,
+                  NULL);
+   if (half_dst)
+      sam->dsts[0]->flags |= IR3_REG_HALF;
 
    /* even though there is only one component, since it ends
     * up in .y/.z/.w rather than .x, we need a split_dest()
     */
    ir3_split_dest(b, dst, sam, idx, 1);
+   if (half_dst)
+      dst[0] = ir3_COV(b, dst[0], half_type(dst_type), dst_type);
 
    /* The # of levels comes from getinfo.z. We need to add 1 to it, since
     * the value in TEX_CONST_0 is zero-based.
@@ -4249,8 +4292,14 @@ emit_tex_txs(struct ir3_context *ctx, nir_tex_instr *tex)
 
    lod = ir3_get_src(ctx, &tex->src[lod_idx].src)[0];
 
+   bool half_dst = false;
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF) {
-      sam = emit_sam(ctx, OPC_GETSIZE, info, dst_type, 0b1111, lod, NULL);
+      half_dst = ir3_tex_query_half_dst(ctx, dst_type);
+      sam = emit_sam(ctx, OPC_GETSIZE, info,
+                     half_dst ? half_type(dst_type) : dst_type, 0b1111, lod,
+                     NULL);
+      if (half_dst)
+         sam->dsts[0]->flags |= IR3_REG_HALF;
    } else {
       /*
        * The maximum value which OPC_GETSIZE could return for one dimension
@@ -4261,6 +4310,10 @@ emit_tex_txs(struct ir3_context *ctx, nir_tex_instr *tex)
    }
 
    ir3_split_dest(b, dst, sam, 0, 4);
+   if (half_dst) {
+      for (unsigned i = 0; i < 4; i++)
+         dst[i] = ir3_COV(b, dst[i], half_type(dst_type), dst_type);
+   }
 
    /* Array size actually ends up in .w rather than .z. This doesn't
     * matter for miplevel 0, but for higher mips the value in z is
@@ -6338,10 +6391,11 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
       so->constlen = MAX2(so->constlen, 8);
    }
 
+   so->has_no_side_effects = !ctx->s->info.writes_memory;
+
    if (so->type == MESA_SHADER_FRAGMENT) {
       so->empty = is_empty(ir) && so->outputs_count == 0 &&
                   so->num_sampler_prefetch == 0;
-      so->has_no_side_effects = !ctx->s->info.writes_memory;
       so->has_no_ds_effects = !so->has_kill && !so->writes_pos &&
                               !so->writes_smask && !so->writes_stencilref;
    }

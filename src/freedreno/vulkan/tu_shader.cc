@@ -22,6 +22,7 @@
 #include "tu_descriptor_set.h"
 #include "tu_device.h"
 #include "tu_lrz.h"
+#include "tu_nir_a2_alpha_workaround.h"
 #include "tu_pipeline.h"
 #include "tu_rmv.h"
 #include "tu_sampler.h"
@@ -386,8 +387,10 @@ lower_vulkan_resource_index(struct tu_device *dev, nir_builder *b,
       }
       assert(dev->physical_device->reserved_set_idx >= 0);
       set = dev->physical_device->reserved_set_idx;
-   } else
+   } else {
       base = nir_imm_int(b, binding_layout->offset / (4 * FDL6_TEX_CONST_DWORDS));
+      set = tu_pipeline_layout_slot(layout, set);
+   }
 
    unsigned stride = binding_layout->size / (4 * FDL6_TEX_CONST_DWORDS);
    assert(util_is_power_of_two_nonzero(stride));
@@ -610,7 +613,30 @@ build_bindless(struct tu_device *dev, nir_builder *b,
    *descriptor_valid = !bind_layout->partially_bound &&
       can_speculate_descriptor;
 
+   set = tu_pipeline_layout_slot(layout, set);
    return bindless_resource_ir3(b, set, desc_offset, can_speculate_descriptor);
+}
+
+nir_def *
+tu_build_desc_set_base(nir_builder *b,
+                       nir_intrinsic_instr *bindless,
+                       struct tu_shader *shader,
+                       bool load_shader_consts_via_preamble,
+                       const struct ir3_const_allocations *const_allocs)
+{
+   nir_def *set_base;
+
+   if (load_shader_consts_via_preamble) {
+      set_base =
+         ir3_load_driver_ubo(b, 2, &shader->const_state.bindless_base_addrs_ubo, nir_intrinsic_desc_set(bindless) * 2);
+   } else {
+      const unsigned dword_base =
+         shader->const_state.bindless_base_const_offset_vec4 * 4 + nir_intrinsic_desc_set(bindless) * 2;
+
+      set_base = nir_load_const_ir3(b, 2, 32, nir_imm_int(b, 0), .base = dword_base);
+   }
+
+   return nir_pack_64_2x32(b, set_base);
 }
 
 /* Loads num_dwords dwords of a bindless descriptor, starting at first_dword,
@@ -629,22 +655,13 @@ load_descriptor_dwords(nir_builder *b,
    nir_intrinsic_instr *bindless = nir_def_as_intrinsic(desc);
    assert(bindless->intrinsic == nir_intrinsic_bindless_resource_ir3);
 
-   nir_def *set_base;
-
-   if (dev->compiler->info->props.load_shader_consts_via_preamble) {
-      set_base =
-         ir3_load_driver_ubo(b, 2, &shader->const_state.bindless_base_addrs_ubo, nir_intrinsic_desc_set(bindless) * 2);
-   } else {
-      const unsigned dword_base =
-         shader->const_state.bindless_base_const_offset_vec4 * 4 + nir_intrinsic_desc_set(bindless) * 2;
-
-      set_base = nir_load_const_ir3(b, 2, 32, nir_imm_int(b, 0), .base = dword_base);
-   }
+   nir_def *set_base =
+      tu_build_desc_set_base(b, bindless, shader, dev->compiler->info->props.load_shader_consts_via_preamble, NULL);
 
    nir_def *descriptor_offset =
       nir_iadd_imm(b, nir_imul_imm(b, bindless->src[0].ssa, FDL6_TEX_CONST_DWORDS * 4), first_dword * 4);
    return nir_load_global_offset(
-      b, num_dwords, 32, nir_pack_64_2x32(b, set_base), descriptor_offset,
+      b, num_dwords, 32, set_base, descriptor_offset,
       .access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE),
       .align_mul = 4, .align_offset = 0);
 }
@@ -850,6 +867,37 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
                              offset - IR3_DP_FS_DYNAMIC);
 
       nir_def_replace(&instr->def, result);
+      return true;
+   }
+
+   case nir_intrinsic_load_barycentric_at_sample: {
+      if (dev->physical_device->dev_id.chip_id != UINT64_C(0x44051431) ||
+          !dev->compiler->info->props.load_shader_consts_via_preamble)
+         return false;
+
+      nir_intrinsic_instr *sample = nir_src_as_intrinsic(instr->src[0]);
+      if (sample && sample->intrinsic == nir_intrinsic_load_sample_id)
+         return false;
+
+      nir_def *msaa = nir_ine_imm(
+         b,
+         ir3_load_driver_ubo(b, 1, &shader->const_state.fdm_ubo,
+                             IR3_DP_FS(msaa_enable) - IR3_DP_FS_DYNAMIC),
+         0);
+
+      nir_def *centre = nir_imm_vec2(b, 0.0, 0.0);
+      nir_def *pos;
+      nir_push_if(b, msaa);
+      {
+         pos = nir_fadd_imm(
+            b, nir_load_sample_pos_from_id(b, 32, instr->src[0].ssa), -0.5);
+      }
+      nir_pop_if(b, NULL);
+      nir_def *offset = nir_if_phi(b, pos, centre);
+      nir_def *bary = nir_load_barycentric_at_offset(
+         b, instr->def.bit_size, offset,
+         .interp_mode = nir_intrinsic_interp_mode(instr));
+      nir_def_replace(&instr->def, bary);
       return true;
    }
 
@@ -1251,6 +1299,8 @@ lower_inline_ubo(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
    if (binding_layout->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
       return false;
 
+   binding.desc_set = tu_pipeline_layout_slot(layout, binding.desc_set);
+
    /* lookup the const offset of the inline UBO */
    struct tu_const_state *const_state = &shader->const_state;
 
@@ -1261,7 +1311,8 @@ lower_inline_ubo(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
       params->dev->physical_device->info->props.load_inline_uniforms_via_preamble_ldgk;
 
    for (unsigned i = 0; i < const_state->num_inline_ubos; i++) {
-      if (const_state->ubos[i].base == binding.desc_set &&
+      if (!const_state->ubos[i].mesh_ring &&
+          const_state->ubos[i].base == binding.desc_set &&
           const_state->ubos[i].offset == binding_layout->offset) {
          range = const_state->ubos[i].size_vec4 * 16;
          if (use_ldg_k) {
@@ -1312,6 +1363,46 @@ lower_inline_ubo(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
    }
 
    nir_def_replace(&intrin->def, val);
+   return true;
+}
+
+static bool
+shader_uses_mesh_ring(nir_shader *shader)
+{
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_mesh_ring_ir3)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+lower_mesh_ring(nir_builder *b, nir_intrinsic_instr *intrin, void *cb_data)
+{
+   if (intrin->intrinsic != nir_intrinsic_load_mesh_ring_ir3)
+      return false;
+
+   struct lower_instr_params *params = (struct lower_instr_params *) cb_data;
+   struct tu_const_state *const_state = &params->shader->const_state;
+   unsigned i = const_state->num_inline_ubos - 1;
+   assert(const_state->ubos[i].mesh_ring);
+
+   b->cursor = nir_before_instr(&intrin->instr);
+   nir_def *addr;
+   if (params->dev->physical_device->info->props.load_inline_uniforms_via_preamble_ldgk) {
+      addr = ir3_load_driver_ubo(b, 2, &const_state->inline_uniforms_ubo, i * 2);
+   } else {
+      addr = nir_load_const_ir3(b, 2, 32, nir_imm_int(b, 0),
+                                .base = const_state->ubos[i].const_offset_vec4 * 4);
+   }
+
+   nir_def_replace(&intrin->def, addr);
    return true;
 }
 
@@ -1638,7 +1729,7 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
          unsigned size_vec4 = push_address ? 1 : DIV_ROUND_UP(binding->size, 16);
          const_state->ubos[const_state->num_inline_ubos++] =
             (struct tu_inline_ubo) {
-               .base = set,
+               .base = tu_pipeline_layout_slot(layout, set),
                .offset = binding->offset,
                .push_address = push_address,
                .const_offset_vec4 =
@@ -1652,16 +1743,32 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
       }
    }
 
+   if (shader_uses_mesh_ring(shader)) {
+      const_state->ubos[const_state->num_inline_ubos++] =
+         (struct tu_inline_ubo) {
+            .push_address = !use_ldg_k,
+            .mesh_ring = true,
+            .const_offset_vec4 =
+               const_allocs->max_const_offset_vec4 + ldgk_consts,
+            .size_vec4 = 1,
+         };
+
+      if (!use_ldg_k)
+         ldgk_consts += align(1, dev->compiler->const_upload_unit);
+   }
+
    ir3_const_alloc(const_allocs, IR3_CONST_ALLOC_INLINE_UNIFORM_ADDRS, ldgk_consts, 1);
 
    if (dev->physical_device->compiler_options.enable_ssbo_emulation ||
        (dev->physical_device->compiler_options.enable_texel_buffer_emulation &&
-        !dev->compiler->info->props.has_resbase)) {
-      const_state->num_bindless_base_addresses = layout->num_sets;
+        !dev->compiler->info->props.has_resbase) ||
+       (dev->physical_device->compiler_options.a2_alpha_fixup && tu_nir_has_a2_alpha_sites(shader))) {
+      const_state->num_bindless_base_addresses =
+         tu_pipeline_layout_num_slots(layout);
 
       if (dev->physical_device->reserved_set_idx >= 0) {
          const_state->num_bindless_base_addresses =
-            MAX2(layout->num_sets,
+            MAX2(tu_pipeline_layout_num_slots(layout),
                  static_cast<unsigned>(dev->physical_device->reserved_set_idx) + 1);
       }
 
@@ -1687,6 +1794,9 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
       progress |= nir_shader_intrinsics_pass(shader, lower_inline_ubo,
                                                nir_metadata_none,
                                                &params);
+      progress |= nir_shader_intrinsics_pass(shader, lower_mesh_ring,
+                                             nir_metadata_control_flow,
+                                             &params);
    }
 
    progress |= nir_shader_instructions_pass(shader,
@@ -2970,6 +3080,17 @@ tu6_emit_vs(struct tu_cs *cs,
                   A6XX_VFD_CNTL_1_REGID4INST(instanceid_regid) |
                   A6XX_VFD_CNTL_1_REGID4PRIMID(vs_primitiveid_regid) |
                   A6XX_VFD_CNTL_1_REGID4VIEWID(viewid_regid));
+
+   if (CHIP == A8XX && ir3_a850_draw_param_sysvals) {
+      /* A850 register 0xa00a (not in a6xx.xml yet): VS registers for draw index,
+       * base vertex and base instance, as the Qualcomm driver programs it.
+       */
+      tu_cs_emit_pkt4(cs, 0xa00a, 1);
+      tu_cs_emit(cs, ir3_find_sysval_regid(vs, SYSTEM_VALUE_DRAW_ID) |
+                     ir3_find_sysval_regid(vs, SYSTEM_VALUE_BASE_VERTEX) << 8 |
+                     ir3_find_sysval_regid(vs, SYSTEM_VALUE_BASE_INSTANCE) << 16 |
+                     regid(63, 0) << 24);
+   }
 }
 TU_GENX(tu6_emit_vs);
 
@@ -3072,7 +3193,9 @@ tu6_emit_fs(struct tu_cs *cs,
             const struct ir3_shader_variant *fs)
 {
    tu_cs_emit_pkt4(cs, REG_A6XX_VFD_CNTL_6, 1);
-   tu_cs_emit(cs, COND(fs && fs->reads_primid, A6XX_VFD_CNTL_6_PRIMID4PSEN));
+   tu_cs_emit(cs, COND(fs && fs->reads_primid, A6XX_VFD_CNTL_6_PRIMID4PSEN) |
+                  COND(CHIP == A8XX && ir3_a850_draw_param_sysvals,
+                       (1u << 1) | (0xfcu << 8)));
 
    tu_cs_emit_regs(cs, PC_PS_CNTL(CHIP, .primitiveiden = fs && fs->reads_primid));
 
@@ -3237,7 +3360,7 @@ tu_upload_shader(struct tu_device *dev,
    if (v->type == MESA_SHADER_VERTEX)
       size += TU6_EMIT_VFD_DEST_MAX_DWORDS;
 
-   const unsigned xs_size = 128;
+   const unsigned xs_size = 136; /* + A850 0xa00a */
    const unsigned vpc_size = 64 + (v->stream_output.num_outputs != 0 ? 256 : 0);
 
    for (auto& variant : {v, binning, safe_const, safe_const_binning}) {
@@ -3425,7 +3548,7 @@ tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
    shader->const_state.inline_uniforms_ubo.idx = -1;
    shader->const_state.bindless_base_addrs_ubo.idx = -1;
 
-   for (unsigned i = 0; i < MAX_SETS; i++)
+   for (unsigned i = 0; i < TU_MAX_API_SETS; i++)
       shader->dynamic_descriptor_sizes[i] = -1;
 
    return shader;
@@ -3438,7 +3561,7 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
    io.bytes(&shader->const_state, sizeof(shader->const_state));
    io.bytes(shader->dynamic_descriptor_sizes, sizeof(shader->dynamic_descriptor_sizes));
    io.u32(shader->view_mask);
-   io.u8(shader->active_desc_sets);
+   io.u32(shader->active_desc_sets);
    io.boolean(shader->per_layer_viewport);
 
    io.variant(shader->variant);
@@ -3456,6 +3579,9 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
       break;
    case MESA_SHADER_FRAGMENT:
       io.bytes(&shader->fs, sizeof(shader->fs));
+      break;
+   case MESA_SHADER_COMPUTE:
+      io.bytes(&shader->mesh, sizeof(shader->mesh));
       break;
    default:
       break;
@@ -3680,6 +3806,42 @@ tu_lower_nir(struct tu_device *dev,
       lower_alpha_to_coverage(nir);
 }
 
+static bool
+tu_remap_desc_set_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+                         void *cb_data)
+{
+   const struct tu_pipeline_layout *layout =
+      (const struct tu_pipeline_layout *) cb_data;
+
+   if (!nir_intrinsic_has_desc_set(intrin))
+      return false;
+
+   nir_intrinsic_set_desc_set(
+      intrin, tu_pipeline_layout_entry(layout, nir_intrinsic_desc_set(intrin)));
+   return true;
+}
+
+static bool
+tu_remap_desc_sets(nir_shader *shader,
+                   const struct tu_pipeline_layout *layout)
+{
+   bool progress = false;
+
+   nir_foreach_variable_with_modes(var, shader,
+                                   nir_var_uniform | nir_var_image |
+                                   nir_var_mem_ubo | nir_var_mem_ssbo) {
+      unsigned set = tu_pipeline_layout_entry(layout, var->data.descriptor_set);
+      if (set != var->data.descriptor_set) {
+         var->data.descriptor_set = set;
+         progress = true;
+      }
+   }
+
+   progress |= nir_shader_intrinsics_pass(shader, tu_remap_desc_set_intrin,
+                                          nir_metadata_all, (void *) layout);
+   return progress;
+}
+
 VkResult
 tu_shader_create(struct tu_device *dev,
                  struct tu_shader **shader_out,
@@ -3698,6 +3860,8 @@ tu_shader_create(struct tu_device *dev,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    shader->per_layer_viewport = info->per_layer_viewport;
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      shader->mesh = info->mesh;
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->fdm_per_layer) {
@@ -3707,6 +3871,9 @@ tu_shader_create(struct tu_device *dev,
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->read_only_input_attachments)
       shader->fs.read_only_input_attachments = true;
+
+   if (layout->num_api_sets != layout->num_sets)
+      NIR_PASS(_, nir, tu_remap_desc_sets, layout);
 
    for (unsigned i = 0; i < layout->num_sets; i++) {
       if (layout->set[i].layout) {
@@ -3748,6 +3915,11 @@ tu_shader_create(struct tu_device *dev,
          .shader = shader,
       };
       NIR_PASS(_, nir, tu_nir_lower_ssbo_address_size, &lower_ssbo_state);
+   }
+
+   if (dev->physical_device->compiler_options.a2_alpha_fixup && shader->const_state.num_bindless_base_addresses) {
+      NIR_PASS(_, nir, tu_nir_lower_a2_alpha, shader, dev->compiler->info->props.load_shader_consts_via_preamble,
+               &const_allocs);
    }
 
    const struct ir3_shader_options options = {
@@ -3909,6 +4081,47 @@ tu6_get_tessmode(const struct nir_shader *shader)
    }
 }
 
+static void
+tu_lower_mesh_pipeline(struct tu_device *dev, nir_shader **nir,
+                       struct tu_shader_info *info, void *mem_ctx)
+{
+   nir_shader *ms = nir[MESA_SHADER_MESH];
+   struct tu_mesh_io io;
+   tu_mesh_gather_io(ms, &io);
+
+   nir[MESA_SHADER_VERTEX] =
+      tu_mesh_build_vs(ms, &io, ir3_get_compiler_options(dev->compiler));
+   ralloc_steal(mem_ctx, nir[MESA_SHADER_VERTEX]);
+
+   unsigned payload_stride = 0;
+   if (nir[MESA_SHADER_TASK]) {
+      payload_stride = tu_mesh_lower_ts(nir[MESA_SHADER_TASK]);
+      info[MESA_SHADER_TASK].mesh = (struct tu_mesh_state) {
+         .chunk_workgroups = tu_mesh_task_chunk(payload_stride),
+         .task_payload_stride = payload_stride,
+      };
+   }
+
+   VkPrimitiveTopology topology =
+      io.verts_per_prim == 1 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
+      io.verts_per_prim == 2 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+                               VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+   tu_mesh_lower_ms(ms, &io, payload_stride);
+   info[MESA_SHADER_MESH].mesh = (struct tu_mesh_state) {
+      .stride = io.stride,
+      .chunk_workgroups = io.chunk_workgroups,
+      .task_payload_stride = payload_stride,
+      .max_primitives = (uint16_t) io.max_primitives,
+      .verts_per_prim = (uint8_t) io.verts_per_prim,
+      .topology = (uint8_t) topology,
+   };
+
+   if (nir[MESA_SHADER_FRAGMENT])
+      tu_mesh_lower_fs_inputs(nir[MESA_SHADER_FRAGMENT],
+                              io.writes_primitive_id);
+}
+
 VkResult
 tu_compile_shaders(struct tu_device *device,
                    VkPipelineCreateFlags2KHR pipeline_flags,
@@ -3924,11 +4137,13 @@ tu_compile_shaders(struct tu_device *device,
                    VkPipelineCreationFeedback *stage_feedbacks)
 {
    struct ir3_shader_key ir3_key = {};
-   struct tu_shader_info info[MESA_SHADER_STAGES] = {};
+   struct tu_shader_info info[MESA_SHADER_MESH_STAGES] = {};
+   nir_shader *mesh_nir[2] = {};
    VkResult result = VK_SUCCESS;
    void *mem_ctx = ralloc_context(NULL);
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       const VkPipelineShaderStageCreateInfo *stage_info = stage_infos[stage];
       if (!stage_info)
@@ -3968,7 +4183,7 @@ tu_compile_shaders(struct tu_device *device,
 
    if (nir_initial_disasm) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-           stage < MESA_SHADER_STAGES;
+           stage < MESA_SHADER_MESH_STAGES;
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage])
          continue;
@@ -3978,7 +4193,20 @@ tu_compile_shaders(struct tu_device *device,
       }
    }
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   if (nir[MESA_SHADER_MESH] &&
+       nir[MESA_SHADER_MESH]->info.stage == MESA_SHADER_MESH) {
+      if (nir_out) {
+         mesh_nir[0] = nir_shader_clone(NULL, nir[MESA_SHADER_MESH]);
+         if (nir[MESA_SHADER_TASK])
+            mesh_nir[1] = nir_shader_clone(NULL, nir[MESA_SHADER_TASK]);
+      }
+      tu_lower_mesh_pipeline(device, nir, info, mem_ctx);
+   } else if (nir[MESA_SHADER_FRAGMENT]) {
+      tu_mesh_lower_fs_inputs(nir[MESA_SHADER_FRAGMENT], false);
+   }
+
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage])
          continue;
@@ -3990,16 +4218,18 @@ tu_compile_shaders(struct tu_device *device,
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
    }
 
-   tu_link_shaders(device, nir, MESA_SHADER_STAGES);
+   tu_link_shaders(device, nir, MESA_SHADER_FRAGMENT + 1);
 
    if (nir_out) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
-           stage < MESA_SHADER_STAGES; stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         if (!nir[stage])
+           stage <= MESA_SHADER_FRAGMENT; stage = static_cast<mesa_shader_stage>(stage + 1)) {
+         if (!nir[stage] || (stage == MESA_SHADER_VERTEX && nir[MESA_SHADER_MESH]))
             continue;
 
          nir_out[stage] = nir_shader_clone(NULL, nir[stage]);
       }
+      nir_out[MESA_SHADER_MESH] = mesh_nir[0];
+      nir_out[MESA_SHADER_TASK] = mesh_nir[1];
    }
 
    /* With pipelines, tessellation modes can be set on either shader, for
@@ -4052,7 +4282,8 @@ tu_compile_shaders(struct tu_device *device,
    if (nir[MESA_SHADER_TESS_CTRL] && !nir[MESA_SHADER_FRAGMENT])
       ir3_key.tcs_store_primid = true;
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (!nir[stage] || shaders[stage])
          continue;
@@ -4082,7 +4313,8 @@ tu_compile_shaders(struct tu_device *device,
 fail:
    ralloc_free(mem_ctx);
 
-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+        stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (shaders[stage]) {
          tu_shader_destroy(device, shaders[stage]);
@@ -4103,7 +4335,11 @@ tu_shader_key_subgroup_size(struct tu_shader_key *key,
                             struct tu_device *dev)
 {
    enum ir3_wavesize_option api_wavesize, real_wavesize;
-   if (!dev->physical_device->expose_double_threadsize) {
+   if (subgroup_info &&
+       subgroup_info->requiredSubgroupSize < dev->compiler->info->threadsize_base) {
+      api_wavesize = IR3_HALF_ONLY;
+      real_wavesize = IR3_SINGLE_ONLY;
+   } else if (!dev->physical_device->expose_double_threadsize) {
       api_wavesize = IR3_SINGLE_ONLY;
       real_wavesize = IR3_SINGLE_ONLY;
    } else {
@@ -4257,6 +4493,45 @@ tu_destroy_empty_shaders(struct tu_device *dev)
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_gs->base);
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs->base);
    vk_pipeline_cache_object_unref(&dev->vk, &dev->empty_fs_fdm->base);
+}
+
+static VkResult
+tu_mesh_setup_create(struct tu_device *dev, struct tu_shader **shader)
+{
+   nir_shader *nir =
+      tu_mesh_build_setup_cs(ir3_get_compiler_options(dev->compiler));
+
+   struct tu_shader_key key = {};
+   tu_shader_key_subgroup_size(&key, true, false, NULL, dev);
+   struct ir3_shader_key ir3_key = {};
+   struct tu_shader_info info = {};
+   struct tu_pipeline_layout layout = {};
+
+   tu_lower_nir(dev, nir, &key, &ir3_key, &info);
+   return tu_shader_create(dev, shader, nir, &key, &info, &ir3_key, NULL, 0,
+                           &layout, false);
+}
+
+VkResult
+tu_init_mesh_shading(struct tu_device *dev)
+{
+   if (p_atomic_read(&dev->mesh_setup))
+      return VK_SUCCESS;
+
+   VkResult result = VK_SUCCESS;
+   mtx_lock(&dev->mutex);
+   if (!dev->mesh_ring) {
+      result = tu_bo_init_new(dev, NULL, &dev->mesh_ring, TU_MESH_RING_SIZE,
+                              TU_BO_ALLOC_INTERNAL_RESOURCE, "mesh ring");
+   }
+   if (result == VK_SUCCESS && !dev->mesh_setup) {
+      struct tu_shader *setup;
+      result = tu_mesh_setup_create(dev, &setup);
+      if (result == VK_SUCCESS)
+         p_atomic_set(&dev->mesh_setup, setup);
+   }
+   mtx_unlock(&dev->mutex);
+   return result;
 }
 
 void

@@ -20,6 +20,8 @@
  */
 #define MAX_SETS 8
 
+#define TU_MAX_API_SETS 32
+
 /* I have no idea what the maximum size is, but the hardware supports very
  * large numbers of descriptors (at least 2^16). This limit is based on
  * CP_LOAD_STATE6, which has a 28-bit field for the DWORD offset, so that
@@ -108,15 +110,67 @@ struct tu_pipeline_layout
    {
       struct tu_descriptor_set_layout *layout;
       uint32_t size;
-   } set[MAX_SETS];
+   } set[TU_MAX_API_SETS];
 
    uint32_t num_sets;
    uint32_t push_constant_size;
+
+   uint32_t num_api_sets;
+   uint32_t api_set_mask;
+   uint32_t slot_mask;
 
    unsigned char blake3[BLAKE3_KEY_LEN];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(tu_pipeline_layout, base, VkPipelineLayout,
                                VK_OBJECT_TYPE_PIPELINE_LAYOUT)
+
+static inline bool
+tu_pipeline_layout_has_set(const struct tu_pipeline_layout *layout,
+                           uint32_t set)
+{
+   return set < layout->num_api_sets &&
+          (layout->api_set_mask & BITFIELD_BIT(set));
+}
+
+static inline uint32_t
+tu_pipeline_layout_entry(const struct tu_pipeline_layout *layout,
+                         uint32_t set)
+{
+   return util_bitcount(layout->api_set_mask &
+                        BITFIELD_MASK(MIN2(set, layout->num_api_sets)));
+}
+
+static inline uint32_t
+tu_pipeline_layout_slot(const struct tu_pipeline_layout *layout,
+                        uint32_t entry)
+{
+   return util_bitcount(layout->slot_mask &
+                        BITFIELD_MASK(MIN2(entry, layout->num_sets)));
+}
+
+static inline uint32_t
+tu_pipeline_layout_num_slots(const struct tu_pipeline_layout *layout)
+{
+   return tu_pipeline_layout_slot(layout, layout->num_sets);
+}
+
+static inline bool
+tu_descriptor_set_layout_needs_slot(const struct tu_descriptor_set_layout *layout)
+{
+   return !layout || layout->size || layout->embedded_samplers ||
+          (layout->flags &
+           (VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR));
+}
+
+static inline struct tu_descriptor_set_layout *
+tu_pipeline_layout_set_layout(const struct tu_pipeline_layout *layout,
+                              uint32_t set)
+{
+   if (!tu_pipeline_layout_has_set(layout, set))
+      return NULL;
+   return layout->set[tu_pipeline_layout_entry(layout, set)].layout;
+}
 
 void tu_pipeline_layout_init(struct tu_pipeline_layout *layout);
 

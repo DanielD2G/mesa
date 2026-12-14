@@ -17,6 +17,7 @@ endif
 
 if with_platform_wayland
   files_vulkan_wsi += files('wsi_common_wayland.c')
+  files_vulkan_wsi += mod_wl.scan_xml('droiddeck-game-frame-acquire-v1.xml', include_core_only : false)
   files_vulkan_wsi += wp_files['fifo-v1']
   files_vulkan_wsi += wp_files['commit-timing-v1']
   files_vulkan_wsi += wp_files['linux-dmabuf-v1']

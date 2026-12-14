@@ -837,6 +837,8 @@ a7xx_gen1 = GPUProps(
         QCTDD08049535 = True,
         QCTDD08407086 = True,
         QCTDD08517960 = True,
+        has_early_preamble = False,
+        has_scalar_predicates = False,
     )
 
 a7xx_gen2 = GPUProps(
@@ -1438,6 +1440,7 @@ a8xx_base = GPUProps(
         round_robin_errata = False,
         max_texel_buffer_range_elements = (1 << 29) - 1,
         max_storage_buffer_range_bytes = (1 << 31) - 1,
+        cube_coord_hang_quirk = True,
 
         QCTDD10204462 = False,
         QCTDD10497382 = False,
@@ -1463,6 +1466,7 @@ a8xx_base_raw_magic_regs = [
         [A6XXRegs.REG_A6XX_RB_UNKNOWN_881D,   0x00000000],
         [A6XXRegs.REG_A6XX_RB_UNKNOWN_881E,   0x00000000],
         [A6XXRegs.REG_A7XX_RB_LRZ_CNTL2,      0x00000000],
+        [A6XXRegs.REG_A8XX_RB_RESOLVE_CR_CNTL, 0x00000001],
         [A6XXRegs.REG_A8XX_RB_RESOLVE_CNTL_5, 0x00000001],
 
         [A6XXRegs.REG_A7XX_SP_UNKNOWN_AB01,   0x00000000],
@@ -1536,6 +1540,7 @@ a8xx_vpc_cache_sm = GPUProps(
 )
 
 add_gpus([
+       GPUId(chip_id=0x44010000, name="Adreno (TM) 810"),
        GPUId(chip_id=0xffff44010000, name="Adreno (TM) 810"),
        GPUId(chip_id=0xffff44010200, name="Adreno (TM) 812"),
     ], A6xxGPUInfo(
@@ -1544,6 +1549,7 @@ add_gpus([
             # This is possibly also needed for a830 (and all of a8xx),
             # move to a8xx_base if confirmed needed for a830.
             has_fs_tex_prefetch = False,
+            disable_gmem = True,
         )],
         gmem_size = 576 * 1024,
         num_ccu = 1,
@@ -1586,7 +1592,8 @@ add_gpus([
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg,
-         GPUProps(QCTDD11454083 = True)],
+         GPUProps(QCTDD11454083 = True),
+         GPUProps(has_indexed_draw_split_quirk = True)],
         gmem_size = 12 * 1024 * 1024,
         num_ccu = 6,
         num_slices = 3,
@@ -1603,12 +1610,15 @@ add_gpus([
 
 add_gpus([
         GPUId(chip_id=0xffff44030a20, name="Adreno (TM) 829"),
+        GPUId(chip_id=0x44030A00, name="Adreno (TM) 829"),
+        GPUId(chip_id=0xffff44030A00, name="Adreno (TM) 829"),
         GPUId(chip_id=0x44030a20, name="Adreno (TM) 829"), # KGSL
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_med,
          GPUProps(
             shading_rate_matches_vk = True,  # TODO confirm this
+            disable_gmem = True,
          )],
         gmem_size = 2432 * 1024,
         num_ccu = 4,
@@ -1628,6 +1638,8 @@ add_gpus([
 
 add_gpus([
         GPUId(chip_id=0xffff44050A31, name="Adreno (TM) 840"),
+        GPUId(chip_id=0x44051431, name="Adreno (TM) 850"), # KGSL
+        GPUId(chip_id=0x44041430, name="Adreno (TM) 845"), # KGSL
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg,

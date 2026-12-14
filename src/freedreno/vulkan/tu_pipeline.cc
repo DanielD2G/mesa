@@ -58,6 +58,14 @@ emit_load_state(struct tu_cs *cs, unsigned opcode, enum a6xx_state_type st,
  */
 #define TU_MAX_PRELOAD_COMBINED_SAMPLERS_PER_STAGE 16
 
+static VkShaderStageFlags
+load_state_stages(const struct tu_pipeline *pipeline,
+                  const struct tu_descriptor_set_binding_layout *binding)
+{
+   return pipeline->active_stages & binding->shader_stages &
+          ~(VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT);
+}
+
 static unsigned
 tu6_load_state_size(struct tu_pipeline *pipeline,
                     struct tu_pipeline_layout *layout)
@@ -73,7 +81,7 @@ tu6_load_state_size(struct tu_pipeline *pipeline,
          struct tu_descriptor_set_binding_layout *binding = &set_layout->binding[j];
          unsigned count = 0;
          /* See comment in tu6_emit_load_state(). */
-         VkShaderStageFlags stages = pipeline->active_stages & binding->shader_stages;
+         VkShaderStageFlags stages = load_state_stages(pipeline, binding);
          unsigned stage_count = util_bitcount(stages);
 
          if (!binding->array_size)
@@ -157,14 +165,14 @@ tu6_emit_load_state(struct tu_device *device,
       struct tu_descriptor_set_layout *set_layout = layout->set[i].layout;
       for (unsigned j = 0; j < set_layout->binding_count; j++) {
          struct tu_descriptor_set_binding_layout *binding = &set_layout->binding[j];
-         unsigned base = i;
+         unsigned base = tu_pipeline_layout_slot(layout, i);
          unsigned offset = binding->offset / 4;
          /* Note: amber sets VK_SHADER_STAGE_ALL for its descriptor layout, and
           * zink has descriptors for each stage in the push layout even if some
           * stages aren't present in a used pipeline.  We don't want to emit
           * loads for unused descriptors.
           */
-         VkShaderStageFlags stages = pipeline->active_stages & binding->shader_stages;
+         VkShaderStageFlags stages = load_state_stages(pipeline, binding);
          unsigned count = binding->array_size;
 
          /* If this is a variable-count descriptor, then the array_size is an
@@ -420,7 +428,7 @@ tu6_emit_xs_config(struct tu_crb &crb, struct tu_shader_stages stages)
 }
 TU_GENX(tu6_emit_xs_config);
 
-static void
+void
 tu6_emit_dynamic_offset(struct tu_cs *cs,
                         const struct ir3_shader_variant *xs,
                         const struct tu_shader *shader,
@@ -1536,6 +1544,10 @@ tu_append_executable(struct tu_pipeline *pipeline,
    struct tu_pipeline_executable exe = {
       .stage = variant->type,
       .stats = variant->info,
+      .subgroup_size =
+         variant->shader_options.api_wavesize == IR3_HALF_ONLY
+            ? variant->compiler->info->threadsize_base / 2
+            : variant->info.subgroup_size,
       .is_binning = variant->binning_pass,
       .nir_from_spirv = nir_from_spirv,
       .nir_final = ralloc_strdup(pipeline->executables_mem_ctx, variant->disasm_info.nir),
@@ -1583,7 +1595,7 @@ tu_hash_shaders(unsigned char *hash,
    if (layout)
       _mesa_blake3_update(&ctx, layout->blake3, sizeof(layout->blake3));
 
-   for (int i = 0; i < MESA_SHADER_STAGES; ++i) {
+   for (int i = 0; i < MESA_SHADER_MESH_STAGES; ++i) {
       if (stages[i] || nir[i]) {
          tu_hash_stage(&ctx, pipeline_flags, stages[i], nir[i], &keys[i]);
       }
@@ -1656,7 +1668,7 @@ tu_nir_shaders_destroy(struct vk_device *device,
       container_of(object, struct tu_nir_shaders, base);
 
    for (unsigned i = 0; i < ARRAY_SIZE(shaders->nir); i++)
-      ralloc_free(shaders->nir[i]);
+      free(shaders->nir[i].data);
 
    vk_pipeline_cache_object_finish(&shaders->base);
    vk_free(&device->alloc, shaders);
@@ -1694,9 +1706,10 @@ tu_nir_shaders_serialize(struct vk_pipeline_cache_object *object,
       container_of(object, struct tu_nir_shaders, base);
 
    for (unsigned i = 0; i < ARRAY_SIZE(shaders->nir); i++) {
-      if (shaders->nir[i]) {
+      if (shaders->nir[i].data) {
          blob_write_uint8(blob, 1);
-         nir_serialize(blob, shaders->nir[i], true);
+         blob_write_uint64(blob, shaders->nir[i].size);
+         blob_write_bytes(blob, shaders->nir[i].data, shaders->nir[i].size);
       } else {
          blob_write_uint8(blob, 0);
       }
@@ -1721,12 +1734,42 @@ tu_nir_shaders_deserialize(struct vk_pipeline_cache *cache,
 
    for (unsigned i = 0; i < ARRAY_SIZE(shaders->nir); i++) {
       if (blob_read_uint8(blob)) {
-         shaders->nir[i] =
-            nir_deserialize(NULL, ir3_get_compiler_options(dev->compiler), blob);
+         size_t size = blob_read_uint64(blob);
+         const void *data = blob_read_bytes(blob, size);
+         if (blob->overrun || !(shaders->nir[i].data = malloc(size))) {
+            tu_nir_shaders_destroy(&dev->vk, &shaders->base);
+            return NULL;
+         }
+         memcpy(shaders->nir[i].data, data, size);
+         shaders->nir[i].size = size;
       }
    }
 
    return &shaders->base;
+}
+
+static bool
+tu_serialize_nir(nir_shader *nir, struct tu_serialized_nir *out)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      return false;
+   }
+   blob_finish_get_buffer(&blob, &out->data, &out->size);
+   return true;
+}
+
+static nir_shader *
+tu_deserialize_nir(void *mem_ctx, struct tu_device *dev,
+                   const struct tu_serialized_nir *serialized)
+{
+   struct blob_reader reader;
+   blob_reader_init(&reader, serialized->data, serialized->size);
+   return nir_deserialize(mem_ctx, ir3_get_compiler_options(dev->compiler),
+                          &reader);
 }
 
 static struct tu_nir_shaders *
@@ -1757,13 +1800,13 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
                                     struct tu_pipeline *pipeline)
 {
    VkResult result = VK_SUCCESS;
-   const VkPipelineShaderStageCreateInfo *stage_infos[MESA_SHADER_STAGES] = {
+   const VkPipelineShaderStageCreateInfo *stage_infos[MESA_SHADER_MESH_STAGES] = {
       NULL
    };
    VkPipelineCreationFeedback pipeline_feedback = {
       .flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT,
    };
-   VkPipelineCreationFeedback stage_feedbacks[MESA_SHADER_STAGES] = { 0 };
+   VkPipelineCreationFeedback stage_feedbacks[MESA_SHADER_MESH_STAGES] = { 0 };
 
    const bool executable_info =
       builder->create_flags &
@@ -1774,6 +1817,12 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
 
    int64_t pipeline_start = os_time_get_nano();
+
+   if (builder->active_stages & VK_SHADER_STAGE_MESH_BIT_EXT) {
+      result = tu_init_mesh_shading(builder->device);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    const VkPipelineCreationFeedbackCreateInfo *creation_feedback =
       vk_find_struct_const(builder->create_info->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
@@ -1793,6 +1842,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
    nir_shader *nir[ARRAY_SIZE(stage_infos)] = { NULL };
    struct tu_shader *shaders[ARRAY_SIZE(stage_infos)] = { NULL };
    nir_shader *post_link_nir[ARRAY_SIZE(nir)] = { NULL };
+   struct tu_serialized_nir retained_nir[ARRAY_SIZE(nir)] = {};
    char *nir_initial_disasm[ARRAY_SIZE(stage_infos)] = { NULL };
    bool cache_hit = false;
 
@@ -1893,10 +1943,12 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
          struct tu_graphics_lib_pipeline *library = builder->libraries[i];
 
          for (unsigned j = 0; j < ARRAY_SIZE(library->shaders); j++) {
-            if (library->shaders[j].nir) {
+            if (library->shaders[j].nir.data) {
                assert(!nir[j]);
-               nir[j] = nir_shader_clone(builder->mem_ctx,
-                     library->shaders[j].nir);
+               nir[j] = tu_deserialize_nir(builder->mem_ctx, builder->device,
+                                           &library->shaders[j].nir);
+               if (!nir[j])
+                  return VK_ERROR_OUT_OF_HOST_MEMORY;
                keys[j] = library->shaders[j].key;
                must_compile = true;
             }
@@ -1985,9 +2037,11 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       unsigned char shader_blake3[BLAKE3_KEY_LEN + 1];
       memcpy(shader_blake3, pipeline_blake3, sizeof(pipeline_blake3));
 
+      bool has_mesh = stage_infos[MESA_SHADER_MESH] || nir[MESA_SHADER_MESH];
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < ARRAY_SIZE(nir);
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         if (stage_infos[stage] || nir[stage]) {
+         if (stage_infos[stage] || nir[stage] ||
+             (stage == MESA_SHADER_VERTEX && has_mesh)) {
             bool shader_application_cache_hit;
             shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
             shaders[stage] =
@@ -2050,12 +2104,22 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       if (retain_nir) {
          nir_shaders =
             tu_nir_shaders_init(builder->device, &nir_blake3, sizeof(nir_blake3));
+         bool serialized = nir_shaders;
          for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
               stage < ARRAY_SIZE(nir); stage = static_cast<mesa_shader_stage>(stage + 1)) {
             if (!post_link_nir[stage])
                continue;
 
-            nir_shaders->nir[stage] = post_link_nir[stage];
+            if (serialized)
+               serialized = tu_serialize_nir(post_link_nir[stage],
+                                             &nir_shaders->nir[stage]);
+            ralloc_free(post_link_nir[stage]);
+            post_link_nir[stage] = NULL;
+         }
+
+         if (!serialized) {
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            goto fail;
          }
 
          nir_shaders = tu_nir_cache_insert(builder->cache, nir_shaders);
@@ -2115,8 +2179,8 @@ done:
    if (nir_shaders) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < ARRAY_SIZE(nir); stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         if (nir_shaders->nir[stage]) {
-            post_link_nir[stage] = nir_shaders->nir[stage];
+         if (nir_shaders->nir[stage].data) {
+            retained_nir[stage] = nir_shaders->nir[stage];
          }
       }
    }
@@ -2130,8 +2194,8 @@ done:
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < ARRAY_SIZE(library->shaders);
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         if (!post_link_nir[stage] && library->shaders[stage].nir) {
-            post_link_nir[stage] = library->shaders[stage].nir;
+         if (!retained_nir[stage].data && library->shaders[stage].nir.data) {
+            retained_nir[stage] = library->shaders[stage].nir;
             keys[stage] = library->shaders[stage].key;
          }
 
@@ -2174,7 +2238,7 @@ done:
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < ARRAY_SIZE(library->shaders);
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         library->shaders[stage].nir = post_link_nir[stage];
+         library->shaders[stage].nir = retained_nir[stage];
          library->shaders[stage].key = keys[stage];
       }
    }
@@ -2298,7 +2362,12 @@ tu_pipeline_builder_parse_layout(struct tu_pipeline_builder *builder,
          struct tu_graphics_lib_pipeline *library = builder->libraries[i];
          builder->layout.num_sets = MAX2(builder->layout.num_sets,
                                          library->num_sets);
-         assert(builder->layout.num_sets <= builder->device->physical_device->usable_sets);
+         builder->layout.num_api_sets = MAX2(builder->layout.num_api_sets,
+                                             library->num_api_sets);
+         builder->layout.api_set_mask |= library->api_set_mask;
+         builder->layout.slot_mask |= library->slot_mask;
+         assert(tu_pipeline_layout_num_slots(&builder->layout) <=
+                builder->device->physical_device->usable_sets);
          for (unsigned j = 0; j < library->num_sets; j++) {
             builder->layout.set[j].layout = library->layouts[j];
          }
@@ -2313,6 +2382,9 @@ tu_pipeline_builder_parse_layout(struct tu_pipeline_builder *builder,
       struct tu_graphics_lib_pipeline *library =
          tu_pipeline_to_graphics_lib(pipeline);
       library->num_sets = builder->layout.num_sets;
+      library->num_api_sets = builder->layout.num_api_sets;
+      library->api_set_mask = builder->layout.api_set_mask;
+      library->slot_mask = builder->layout.slot_mask;
       for (unsigned i = 0; i < library->num_sets; i++) {
          library->layouts[i] = builder->layout.set[i].layout;
          if (library->layouts[i])
@@ -2352,7 +2424,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    uint32_t safe_variants =
       ir3_trim_constlen(variants, dev->compiler);
 
-   unsigned dynamic_descriptor_sizes[MAX_SETS] = { };
+   unsigned dynamic_descriptor_sizes[TU_MAX_API_SETS] = { };
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
         stage < ARRAY_SIZE(variants); stage = static_cast<mesa_shader_stage>(stage + 1)) {
@@ -2364,7 +2436,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
             draw_states[stage] = shaders[stage]->state;
          }
 
-         for (unsigned i = 0; i < MAX_SETS; i++) {
+         for (unsigned i = 0; i < TU_MAX_API_SETS; i++) {
             if (shaders[stage]->dynamic_descriptor_sizes[i] >= 0) {
                dynamic_descriptor_sizes[i] =
                   shaders[stage]->dynamic_descriptor_sizes[i];
@@ -2401,7 +2473,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
    }
 
    unsigned dynamic_descriptor_offset = 0;
-   for (unsigned i = 0; i < MAX_SETS; i++) {
+   for (unsigned i = 0; i < TU_MAX_API_SETS; i++) {
       prog->dynamic_descriptor_offsets[i] = dynamic_descriptor_offset;
       dynamic_descriptor_offset += dynamic_descriptor_sizes[i];
    }
@@ -3336,7 +3408,7 @@ tu6_blend_size(struct tu_device *dev,
 {
    unsigned num_rts = alpha_to_coverage_enable ?
       MAX2(cb->attachment_count, 1) : cb->attachment_count;
-   return 8 + 5 * num_rts;
+   return 8 + (CHIP >= A8XX ? 2 : 0) + 5 * num_rts;
 }
 
 template <chip CHIP>
@@ -3405,6 +3477,7 @@ tu6_emit_blend(struct tu_cs *cs,
                                           .sample_mask = sample_mask));
 
    unsigned num_remapped_rts = 0;
+   uint32_t lrz_color_comp_mask = 0;
    for (unsigned i = 0; i < num_rts; i++) {
       if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
          continue;
@@ -3412,6 +3485,8 @@ tu6_emit_blend(struct tu_cs *cs,
       num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
       if ((cb->color_write_enables & (1u << i)) && i < cb->attachment_count) {
+         if (CHIP >= A8XX && remapped_idx < 8)
+            lrz_color_comp_mask |= (att->write_mask & 0xf) << (remapped_idx * 4);
          const enum a3xx_rb_blend_opcode color_op = tu6_blend_op(att->color_blend_op);
          const enum adreno_rb_blend_factor src_color_factor =
             tu6_blend_factor(static_cast<VkBlendFactor>(att->src_color_blend_factor));
@@ -3464,6 +3539,8 @@ tu6_emit_blend(struct tu_cs *cs,
    }
    tu_cs_emit_regs(cs, A6XX_SP_PS_MRT_CNTL(.mrt = num_remapped_rts));
    tu_cs_emit_regs(cs, A6XX_RB_PS_MRT_CNTL(.mrt = num_remapped_rts));
+   if (CHIP >= A8XX)
+      tu_cs_emit_regs(cs, GRAS_LRZ_COLOR_COMP_MASK(CHIP, .dword = lrz_color_comp_mask));
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_blend_constants_state[] = {
@@ -5230,7 +5307,6 @@ tu_GetPipelineExecutablePropertiesKHR(
       uint32_t* pExecutableCount,
       VkPipelineExecutablePropertiesKHR* pProperties)
 {
-   VK_FROM_HANDLE(tu_device, dev, _device);
    VK_FROM_HANDLE(tu_pipeline, pipeline, pPipelineInfo->pipeline);
    VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutablePropertiesKHR, out,
                           pProperties, pExecutableCount);
@@ -5247,8 +5323,7 @@ tu_GetPipelineExecutablePropertiesKHR(
 
          VK_COPY_STR(props->description, _mesa_shader_stage_to_string(stage));
 
-         props->subgroupSize =
-            dev->compiler->info->threadsize_base * (exe->stats.double_threadsize ? 2 : 1);
+         props->subgroupSize = exe->subgroup_size;
       }
    }
 

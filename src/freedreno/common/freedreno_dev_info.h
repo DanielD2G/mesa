@@ -528,6 +528,7 @@ struct fd_dev_info {
 
       /* Whether the device supports the image processing opcode */
       bool has_image_processing;
+      bool disable_gmem;
 
       /* The amount of valid draw state IDs. */
       uint32_t max_draw_states;
@@ -597,6 +598,11 @@ struct fd_dev_info {
        * together.
        */
       bool has_fs_wave_pair_mode;
+
+      bool cube_coord_hang_quirk;
+
+      /* Long indexed triangle-list draws can hang Adreno 830. */
+      bool has_indexed_draw_split_quirk;
    } props;
 
 #define FD_QUIRK(info, name) (info)->quirks.name

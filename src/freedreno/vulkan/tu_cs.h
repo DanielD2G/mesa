@@ -117,6 +117,7 @@ struct tu_cs
    bool writeable;
    /* Whether entries of this CS may be submitted to the kernel as IB1s. */
    bool ib1;
+   uint32_t initial_size;
    uint32_t next_bo_size;
    VkResult status;
 
